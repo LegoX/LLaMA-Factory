@@ -346,3 +346,15 @@ Completed full-length training, 512K execution, complete native-checkpoint
 conversion and serving evaluation still require separate acceptance checks.
 A fresh CUDA environment installation was not tested. CPU and packaging
 results alone do not certify those paths.
+
+## MTP compatibility fixes (Megatron-Core 0.18.2)
+
+Ported from [LegoX/LLaMA-Factory commit 9bdeb7b](https://github.com/LegoX/LLaMA-Factory/commit/9bdeb7b83935ba7644ae7d37e3ae088805e674fa):
+
+- Preserve packed rows' existing (m)RoPE positions when MTP is enabled; do not read the non-packing branch's undefined `position_ids`.
+- Accept the extra `padding_mask` passed by MTP full recomputation for dense models. A nonempty argument for MoE is rejected rather than silently discarded; an upstream implementation that already accepts the parameter is left unchanged.
+- Route MTP output projection and CE through the existing chunked vocabulary-parallel processor when sequence parallelism is enabled. Retain upstream label rolling, masking and auxiliary-loss scaling. Other models/paths fall back to the original processor. Repeated patch installation is safe.
+
+These fixes do not enable MTP or change existing run configurations. They primarily fix MTP execution and bound its logits memory; MTP-disabled runs do not gain throughput from them. Non-unit loss weighting with MTP remains unsupported where the existing trainer guard rejects it.
+
+`tests/train/test_mca_mtp.py` checks packed positions, recompute signature handling, fallback/idempotence, and compares actual installed Megatron MTP loss with the adapter chunked path on CPU (loss values and hidden/output-weight gradients, one/two MTP layers, per-token scaling and zero masks). Numerical tests use TP1 and a CPU segment-roll reference; they do not certify distributed CP/TP communication, CUDA memory usage or end-to-end GPU MTP training. Rebuild neither datasets nor checkpoints solely for these code fixes; use the updated source consistently on all nodes for the next launch.
