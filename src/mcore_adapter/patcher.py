@@ -1,9 +1,11 @@
+import inspect
 import math
 import sys
 from bisect import bisect_right, insort
 from typing import Optional
 
 import megatron.core.transformer.moe.router
+import megatron.core.transformer.multi_token_prediction
 import torch
 from megatron.core.transformer.moe.moe_utils import (
     get_tokens_per_expert_and_token_count,
@@ -294,3 +296,76 @@ def patch_apply_aux_loss():
         return probs
 
     megatron.core.transformer.moe.router.TopKRouter._apply_aux_loss = _apply_aux_loss
+
+
+def patch_mtp_checkpointed_forward():
+    """
+    megatron-core 0.18.2: MultiTokenPredictionLayer.forward passes padding_mask to _checkpointed_forward under
+    recompute_granularity=full, but _checkpointed_forward does not accept it. padding_mask only feeds MoE routing,
+    so it is dropped for dense models (or when None); a real MoE padding mask is rejected instead of silently ignored.
+    """
+    layer_cls = megatron.core.transformer.multi_token_prediction.MultiTokenPredictionLayer
+    original = layer_cls._checkpointed_forward
+    if "padding_mask" in inspect.signature(original).parameters:
+        return
+
+    def _checkpointed_forward(self, *args, padding_mask=None, **kwargs):
+        if padding_mask is not None and self.config.num_moe_experts:
+            raise NotImplementedError("MTP full recompute drops padding_mask, which MoE routing needs")
+        return original(self, *args, **kwargs)
+
+    layer_cls._checkpointed_forward = _checkpointed_forward
+
+
+def patch_mtp_chunked_loss():
+    """
+    megatron-core 0.18.2 process_mtp_loss materializes full [s, b, V/TP] MTP logits (~30 GiB fp32 per rank at 256K
+    with CP2/TP4). Keep its label rolling, masking and scaling, but compute logits + cross entropy through the model's
+    chunked_vocab_parallel_output_processor, as the main loss already does.
+    """
+    import megatron.core.models.gpt.gpt_model as gpt_model
+
+    original = megatron.core.transformer.multi_token_prediction.process_mtp_loss
+
+    class _DeferredLogits:
+        def __init__(self, hidden_states):
+            self.hidden_states = hidden_states
+
+    def process_mtp_loss(
+        *, output_layer, output_weight, runtime_gather_output, compute_language_model_loss, scale_logits_fn=None, **kwargs
+    ):
+        model = getattr(compute_language_model_loss, "__self__", None)
+        if not hasattr(model, "chunked_vocab_parallel_output_processor") or not output_layer.sequence_parallel:
+            return original(
+                output_layer=output_layer,
+                output_weight=output_weight,
+                runtime_gather_output=runtime_gather_output,
+                compute_language_model_loss=compute_language_model_loss,
+                scale_logits_fn=scale_logits_fn,
+                **kwargs,
+            )
+
+        def deferred_output_layer(hidden_states, weight=None, runtime_gather_output=None):
+            return _DeferredLogits(hidden_states), None
+
+        def chunked_loss(labels, logits):
+            return model.chunked_vocab_parallel_output_processor(
+                hidden_states=logits.hidden_states,
+                output_layer=output_layer,
+                output_weight=output_weight,
+                labels=labels,
+                runtime_gather_output=runtime_gather_output,
+                compute_language_model_loss=compute_language_model_loss,
+                scale_logits=scale_logits_fn or (lambda x: x),
+            )
+
+        return original(
+            output_layer=deferred_output_layer,
+            output_weight=output_weight,
+            runtime_gather_output=runtime_gather_output,
+            compute_language_model_loss=chunked_loss,
+            scale_logits_fn=None,
+            **kwargs,
+        )
+
+    gpt_model.process_mtp_loss = process_mtp_loss

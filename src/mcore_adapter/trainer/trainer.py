@@ -55,6 +55,8 @@ from ..patcher import (
     patch_apply_aux_loss,
     patch_hybrid_optimizer,
     patch_megatron_preload_tensors_non_blocking,
+    patch_mtp_checkpointed_forward,
+    patch_mtp_chunked_loss,
     patch_torch_find_nd_overlapping_shards,
     patch_torch_validate_global_plan,
 )
@@ -162,6 +164,8 @@ class McaTrainer(Trainer):
         patch_megatron_preload_tensors_non_blocking(non_blocking=args.ckpt_d2h_non_blocking)
         patch_hybrid_optimizer()
         patch_apply_aux_loss()
+        patch_mtp_checkpointed_forward()
+        patch_mtp_chunked_loss()
         initialize_megatron(args=args)
         self.args = args
         super().__init__(
@@ -334,7 +338,8 @@ class McaTrainer(Trainer):
 
         if "position_ids" not in inputs:
             inputs["position_ids"] = None
-        if self.model.config.mtp_num_layers:
+        if self.model.config.mtp_num_layers and not self.args.sequence_packing:
+            # packed rows get their (m)rope position_ids in _packing_sequence; position_ids exists only here
             inputs["position_ids"] = position_ids
         inputs = self._get_batch_on_this_cp_rank(inputs)
         return inputs

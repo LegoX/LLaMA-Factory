@@ -1,4 +1,11 @@
-# Qwen3.5-35B-A3B-Base 512K YaRN training
+# 512K YaRN training with LLaMA-Factory and mcore_adapter
+
+This guide covers two reference recipes that share one environment, launcher and workflow:
+
+- **Qwen3.5-35B-A3B-Base** (MoE, one node, 8×H200): [example YAML](qwen3_5_35b_a3b_base_512k_yarn.yaml), described in the sections below.
+- **Qwen3.8-27B** (dense, with MTP, three nodes, 24×H200): [example YAML](qwen3_8_27b_512k_mtp.yaml), see [Qwen3.8-27B (dense, with MTP)](#qwen38-27b-dense-with-mtp) for what differs.
+
+Unless a section names one model, it applies to both.
 
 ## Scope and validation
 
@@ -37,6 +44,8 @@ The LLaMA-Factory `workflow.py` integration is included in this branch. The adap
 | Adapter: `src/mcore_adapter/models/converter/model_converter.py` | Ignore auxiliary MTP weights when MTP training is disabled. |
 | Adapter: `src/mcore_adapter/models/sequence_packing_mixin.py`, `trainer.py`, `models/qwen3_5/modeling_qwen3_5.py` | Flat THD layout for `neat_packing` with context parallelism, `LF_PACK_SUBSEQ_ALIGN` boundary alignment, mRoPE position alignment for packed rows. |
 | Adapter: `src/mcore_adapter/trainer/trainer.py` | `EpochShuffledSampler`: seeded per-epoch permutation with exact global-step drop_last across data-parallel ranks, enabled by `MCA_EPOCH_SHUFFLE_SEED`. |
+| Adapter: `src/mcore_adapter/patcher.py` | MTP fixes for Megatron-Core 0.18.2. `patch_mtp_checkpointed_forward`: under `recompute_granularity: full`, `MultiTokenPredictionLayer.forward` passes `padding_mask` to `_checkpointed_forward`, which does not accept it; it is dropped for dense models and rejected for MoE (where routing needs it). `patch_mtp_chunked_loss`: compute MTP logits and cross entropy through the model's chunked vocabulary-parallel output processor instead of materializing full `[s, b, V/TP]` MTP logits (about 30 GiB FP32 per rank at 256K with CP2/TP4). |
+| Adapter: `src/mcore_adapter/trainer/trainer.py` | Apply both MTP patches before `initialize_megatron`; with sequence packing, keep the packed rows' (m)RoPE `position_ids` instead of overwriting them for MTP. |
 | Adapter: `src/mcore_adapter/trainer/trainer.py` | Scale the per-token loss by `cp_size` under context parallelism: every CP rank reports the CP-summed token count and Megatron divides gradients by the DP×CP-reduced count, so without the factor gradients were `1/cp_size` of the correct value (reported `grad_norm` halved at CP2). |
 
 The bundle preserves the reference implementation, including optional loss weighting and benchmark instrumentation, and adds the Qwen3.6 MTP loading guard. Optional features need not be enabled for this YAML. It does not include unrelated HF RoPE/Liger edits, private datasets, or other experimental configurations.
@@ -124,6 +133,32 @@ These checks use existing installed dependencies with clean **source** checkouts
 `save_strategy: "no"` disables periodic checkpoints. The local workflow still calls final `trainer.save_model()` unless `benchmark_skip_final_save` is enabled; this example leaves its patched default at `false`. `save_only_model: true`, `save_hf_model: false`, and `ckpt_format: torch_dist` select final MCore model output, not HF weights or a full optimizer-resumable checkpoint. Logs and trainer metadata may still be written.
 
 There are no intermediate checkpoints or optimizer state for an exact interrupted-run resume. Verify all final model shards and metadata before conversion. The training CLI now automatically converts the final native checkpoint with the existing `scripts/megatron_merge.py`, using `export_dir` or `output_dir + "-hf"`. It preserves the trained MRoPE/YaRN fields and validates the exported tokenizer, chat template and weight shards. Direct HF saving and skipped final saves do not trigger a second conversion.
+
+## Qwen3.8-27B (dense, with MTP)
+
+The [example YAML](qwen3_8_27b_512k_mtp.yaml) is sanitized from a three-node **24×H200** full-SFT run of Qwen3.8-27B at 512K. Training parameters are kept; model, data and output paths, the dataset name and the three step values are placeholders. Environment, installation, data registration, launch and export are the same as above. The YAML has not been re-run as a file; it matches the reference run's configuration.
+
+What differs from the Qwen3.5 recipe:
+
+- **Topology:** TP4 / PP1 / CP2, sequence parallelism, no expert parallelism (dense model). Data parallel size is 24 / (4 × 2) = 3, so the global batch is `1 × 16 × 3 = 48` rows per optimizer step. No optimizer CPU offload.
+- **Packing:** `packing: true` with `neat_packing: true` and `cutoff_len: 524288`. A training row is a packed row of up to 524,288 tokens, and samples in one row do not attend to each other.
+- **MTP:** `mtp_num_layers: 1` and `additional_configs.mtp_loss_scaling_factor: 0.1`. This needs the two MTP changes in the checklist above (`patcher.py`, `trainer.py`); without them, full recomputation fails in the MTP layer and the MTP loss materializes full-vocabulary logits.
+- **Positions:** mRoPE with YaRN factor 2 over the native 262,144 positions, the same fields as the Qwen3.5 recipe.
+- **Template:** `qwen3_6`, as in the reference run (not the `qwen3_8` template on `main`).
+- **Hardware:** three nodes of 8×H200. Export `NNODES=3`, `NODE_RANK`, `MASTER_ADDR` and `MASTER_PORT` on every node and run the same `run.sh` command on each.
+
+### Steps
+
+`max_steps`, `warmup_steps` and `lr_scheduler_kwargs.lr_decay_steps` are `SET_ME` and must be computed from your data. The count is in **packed rows**, not samples: with packing, several samples share one row, so the number of rows is known only after preprocessing (for example the training dataset length the trainer reports at start, or the length of the dataset saved under `tokenized_path`).
+
+```text
+steps_per_epoch = ceil(packed_rows / 48)        # padding sampler, as in "Data and schedule"
+max_steps       = epochs × steps_per_epoch
+lr_decay_steps  = max_steps
+warmup_steps    ≈ 10% of max_steps
+```
+
+The reference run trained 8 epochs at 23 steps per epoch: `max_steps: 184`, `warmup_steps: 18`. Recompute for any other data, epoch count or node count; if the number of GPUs changes, the data parallel size and therefore the global batch change too.
 
 ## Sharing safely
 
